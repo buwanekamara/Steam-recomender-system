@@ -19,56 +19,57 @@ ML_MODELS = {}
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
-    Handles server startup and shutdown. 
-    Loads data and trains models once when the server boots up.
+    Handles server startup. Loads your pre-merged CSV and trains models.
     """
     print("🤖 Initializing Recommendation Engine & Loading Datasets...")
     
-    # Define paths to your datasets (place these files inside your backend folder)
-    interactions_path = "user_interactions.csv"  # Replace with your actual user interactions csv filename
+    # We now only need your single merged file
     metadata_path = "steam_metadata_full.csv"
     
-    # Fallback to Mock Data if files aren't found yet so your server doesn't crash on first run
-    if not os.path.exists(interactions_path) or not os.path.exists(metadata_path):
-        print("⚠️ Warning: Actual datasets not found. Creating inline mock data for demonstration.")
-        # Create minimal mock datasets matching your notebook structure
-        df_mock = pd.DataFrame({
-            'userId': [151603712, 151603712, 187117393, 187117393, 23434],
-            'game': ['The Elder Scrolls V Skyrim', 'Dota 2', 'Dota 2', 'Fallout 4', 'The Elder Scrolls V Skyrim'],
-            'rating': [5.0, 4.0, 5.0, 4.5, 3.0]
+    if not os.path.exists(metadata_path):
+        print("⚠️ Warning: steam_metadata_full.csv not found. Creating inline mock data.")
+        # Fallback Mock Data
+        df = pd.DataFrame({
+            'userId': [151603712, 151603712, 187117393],
+            'game': ['The Elder Scrolls V Skyrim', 'Dota 2', 'Fallout 4'],
+            'rating': [5.0, 4.0, 4.5]
         })
-        df_meta_mock = pd.DataFrame({
-            'game': ['The Elder Scrolls V Skyrim', 'Dota 2', 'Fallout 4', 'Grand Theft Auto V', 'Counter-Strike Global Offensive'],
-            'genres': ['RPG', 'Action, Strategy', 'RPG', 'Action, Adventure', 'Action'],
-            'tags': ['Open World, RPG', 'MOBA, Strategy', 'Post-apocalyptic, RPG', 'Open World, Crime', 'FPS, Multiplayer']
+        df_metadata = pd.DataFrame({
+            'game': ['The Elder Scrolls V Skyrim', 'Dota 2', 'Fallout 4'],
+            'genre': ['RPG', 'Action', 'RPG'],
+            'tags': ['Open World, Fantasy', 'MOBA, Strategy', 'Post-apocalyptic']
         })
-        df = df_mock
-        df_metadata = df_meta_mock
     else:
-        # Load your real datasets
-        df = pd.read_csv(interactions_path)
-        df_metadata = pd.read_csv(metadata_path)
+        print("📁 Found steam_metadata_full.csv! Processing data...")
+        df = pd.read_csv(metadata_path)
         
-        # Apply your notebook's preprocessing filtering (e.g., active users >= 5 games)
-        # Assuming explicit 'rating' column has already been computed via quantiles as per your notebook
+        # 1. Apply Notebook Preprocessing (Assign columns, filter 'play', create ratings)
+        df.columns = ['userId', 'game', 'behavior', 'value', 'zero', 'genre', 'tags', 'price']
+        df = df[df['behavior'] == 'play'].copy()
+        
+        # Calculate quantiles to create the 1-5 rating scale
+        df['rating'] = pd.qcut(df['value'], 5, labels=[1, 2, 3, 4, 5]).astype(float)
+        
+        # Filter for active users (>= 5 games)
         user_counts = df['userId'].value_counts()
         active_users = user_counts[user_counts >= 5].index
         df = df[df['userId'].isin(active_users)].reset_index(drop=True)
+        
+        # Extract unique game metadata for the TF-IDF vectorizer
+        df_metadata = df[['game', 'genre', 'tags']].drop_duplicates().reset_index(drop=True)
 
     # --- 1. Content-Based Setup (TF-IDF) ---
-    # Merge genres and tags into a unified metadata string
-    df_metadata['metadata_soup'] = df_metadata['genres'].fillna('') + ' ' + df_metadata['tags'].fillna('')
+    print("🧠 Building Content Vectorizer...")
+    df_metadata['metadata_soup'] = df_metadata['genre'].fillna('') + ' ' + df_metadata['tags'].fillna('')
     
     tfidf = TfidfVectorizer(stop_words='english')
     tfidf_matrix = tfidf.fit_transform(df_metadata['metadata_soup'])
     cosine_sim = cosine_similarity(tfidf_matrix, tfidf_matrix)
     
-    # Mapping of game titles to metadata index
     indices = pd.Series(df_metadata.index, index=df_metadata['game']).drop_duplicates()
 
     # --- 2. Collaborative Filtering Setup (SVD) ---
-    # FIX: We ensure we handle the data parsing natively through Surprise. 
-    # (If you implemented a train/test split, train only on the train_df subset here to fix data leakage)
+    print("📈 Training Collaborative SVD Model...")
     reader = Reader(rating_scale=(1, 5))
     surprise_data = Dataset.load_from_df(df[['userId', 'game', 'rating']], reader)
     trainset = surprise_data.build_full_trainset()
@@ -83,9 +84,8 @@ async def lifespan(app: FastAPI):
     ML_MODELS["cosine_sim"] = cosine_sim
     ML_MODELS["svd_model"] = svd_model
     
-    print("✅ Recommendation models successfully loaded into memory!")
+    print("✅ Recommendation models successfully loaded and ready!")
     yield
-    # Clean up models on shutdown if necessary
     ML_MODELS.clear()
 
 # Initialize FastAPI with the lifespan context manager
